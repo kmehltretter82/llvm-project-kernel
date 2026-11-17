@@ -706,6 +706,24 @@ def QEMUMigrationConsistencyChecker : Checker<"MigrationConsistency">,
                   "Semicolon-separated externally proven reachable VMState "
                   "description identifiers for pointer VARRAY analysis",
                   "",
+                  InAlpha>,
+    CmdLineOption<Boolean,
+                  "EnableMissingVMSDDiagnostics",
+                  "Report QOM devices with guest-writable MMIO state and no "
+                  "dc->vmsd (report-only)",
+                  "false",
+                  InAlpha>,
+    CmdLineOption<String,
+                  "BaselineSchemaManifest",
+                  "Path to baseline VMStateDescription schema manifest TSV "
+                  "from the previous release tag",
+                  "",
+                  InAlpha>,
+    CmdLineOption<String,
+                  "DumpSchemaManifest",
+                  "Path to output TSV file where discovered VMStateDescription "
+                  "schemas are appended",
+                  "",
                   InAlpha>
   ]>,
   Documentation<NotDocumented>;
@@ -726,7 +744,38 @@ def QEMUResourceLifetimeChecker : Checker<"ResourceLifetime">,
   HelpText<"Check path-sensitive QEMU resource lifetime rules">,
   Documentation<NotDocumented>;
 
-} // end "alpha.qemu"
+def QEMUMigrationLifecycleChecker : Checker<"MigrationLifecycle">,
+  HelpText<"Check AST-level QEMU migration and realize lifecycle invariants">,
+  CheckerOptions<[
+    CmdLineOption<String,
+                  "DumpClassCountManifest",
+                  "Path to output TSV file where concrete CPU/device class "
+                  "features, count assignments, and feature implications are "
+                  "appended",
+                  "",
+                  InAlpha>,
+    CmdLineOption<String,
+                  "ClassCountManifest",
+                  "Path to input TSV file of concrete CPU/device class count "
+                  "and feature facts for cross-TU VMSTATE_VALIDATE checking",
+                  "",
+                  InAlpha>
+  ]>,
+  Documentation<NotDocumented>;
+
+def QEMUMigratedIndexChecker : Checker<"MigratedIndex">,
+  HelpText<"Emit one ranked AST record per unvalidated migrated array index field">,
+  Documentation<NotDocumented>;
+
+def QEMUStableCountFieldsChecker : Checker<"StableCountFields">,
+  HelpText<"Keep AST-proven realize/property count fields stable across opaque calls">,
+  Documentation<NotDocumented>;
+
+def QEMUDeviceLifecycleChecker : Checker<"DeviceLifecycle">,
+  HelpText<"Check AST-level QEMU QOM/qdev realize, errp, and teardown lifecycle invariants">,
+  Documentation<NotDocumented>;
+
+} // end "alpha.qemu" 
 
 //===----------------------------------------------------------------------===//
 // C++ checkers.

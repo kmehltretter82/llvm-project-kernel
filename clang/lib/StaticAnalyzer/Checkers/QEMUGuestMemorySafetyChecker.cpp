@@ -2051,13 +2051,13 @@ class QEMUGuestMemorySafetyChecker
       addCallback(fieldInitializer(ILE, "write"), InputClass::MMIO, {1, 2, 3},
                   {}, 1, 3, AccessSizeLimit);
       addCallback(fieldInitializer(ILE, "read_with_attrs"), InputClass::MMIO,
-                  {1, 3, 4}, {}, 1, 3, AccessSizeLimit);
+                  {1, 3}, {}, 1, 3, AccessSizeLimit);
       addCallback(fieldInitializer(ILE, "write_with_attrs"), InputClass::MMIO,
-                  {1, 2, 3, 4}, {}, 1, 3, AccessSizeLimit);
+                  {1, 2, 3}, {}, 1, 3, AccessSizeLimit);
       if (const InitListExpr *Valid =
               semanticInitList(fieldInitializer(ILE, "valid")))
         addCallback(fieldInitializer(Valid, "accepts"), InputClass::MMIO,
-                    {1, 2, 3, 4}, {}, 1, 2, 8);
+                    {1, 2, 3}, {}, 1, 2, 8);
       if (ExplicitAccessSize && *ExplicitAccessSize > 0 &&
           *ExplicitAccessSize < 8) {
         uint64_t DataMaximum = (uint64_t(1) << (*ExplicitAccessSize * 8)) - 1;
@@ -8604,13 +8604,24 @@ class QEMUGuestMemorySafetyChecker
     if (!CharWidth || OffsetBits % CharWidth)
       return UnknownVal();
 
-    SVal BaseExtent =
-        getDynamicExtentWithOffset(State, pointerValue(Member->getBase(), C));
+    SVal BasePtr = pointerValue(Member->getBase(), C);
+    const MemRegion *BaseReg = pointerBaseRegion(BasePtr);
+    bool IsHeapAllocated =
+        BaseReg && isa<HeapSpaceRegion>(BaseReg->getMemorySpace(State));
+    SVal BaseExtent = getDynamicExtentWithOffset(State, BasePtr);
     if (!hasUsableExtent(State, BaseExtent, C.getSValBuilder()))
       return UnknownVal();
     SVal Offset = C.getSValBuilder().makeArrayIndex(OffsetBits / CharWidth);
-    return C.getSValBuilder().evalBinOp(State, BO_Sub, BaseExtent, Offset,
-                                        C.getSValBuilder().getArrayIndexType());
+    SVal TailBytes = C.getSValBuilder().evalBinOp(
+        State, BO_Sub, BaseExtent, Offset,
+        C.getSValBuilder().getArrayIndexType());
+    if (!IsHeapAllocated) {
+      if (const llvm::APSInt *KnownTail =
+              C.getSValBuilder().getKnownValue(State, TailBytes))
+        if (*KnownTail <= 0)
+          return UnknownVal();
+    }
+    return TailBytes;
   }
 
   static const MemRegion *pointerBaseRegion(SVal Value) {
@@ -13428,16 +13439,31 @@ public:
     SVal Count = UnknownVal();
     const ConstantArrayType *Array =
         C.getASTContext().getAsConstantArrayType(Base->getType());
+    bool IsZeroOrIncompleteArray =
+        C.getASTContext().getAsIncompleteArrayType(Base->getType()) != nullptr ||
+        (Array && Array->getSize().getActiveBits() <= 64 &&
+         Array->getSize().getZExtValue() == 0);
     bool FlexibleArrayLike =
-        Array && Array->getSize().getActiveBits() <= 64 &&
-        Array->getSize().getZExtValue() <= 1 &&
-        Base->isFlexibleArrayMemberLike(
-            C.getASTContext(),
-            C.getASTContext().getLangOpts().getStrictFlexArraysLevel());
+        IsZeroOrIncompleteArray ||
+        (Array && Array->getSize().getActiveBits() <= 64 &&
+         Array->getSize().getZExtValue() <= 1 &&
+         Base->isFlexibleArrayMemberLike(
+             C.getASTContext(),
+             C.getASTContext().getLangOpts().getStrictFlexArraysLevel()));
+    SVal BaseSVal = C.getSVal(ASE->getBase());
+    const MemRegion *ArrBaseReg = pointerBaseRegion(BaseSVal);
+    bool ArrIsHeap =
+        ArrBaseReg && isa<HeapSpaceRegion>(ArrBaseReg->getMemorySpace(State));
     SVal RuntimeCount = getDynamicElementCountWithOffset(
-        State, C.getSVal(ASE->getBase()), ASE->getType());
+        State, BaseSVal, ASE->getType());
     bool HasDynamicCount =
         hasUsableExtent(State, RuntimeCount, C.getSValBuilder());
+    if (HasDynamicCount && FlexibleArrayLike && !ArrIsHeap) {
+      if (const llvm::APSInt *KnownRC =
+              C.getSValBuilder().getKnownValue(State, RuntimeCount))
+        if (*KnownRC <= 0)
+          HasDynamicCount = false;
+    }
     bool HasStaticCount =
         Array && !FlexibleArrayLike && Array->getSize().getActiveBits() <= 64;
     if (HasStaticCount) {
@@ -13498,6 +13524,8 @@ public:
     QualType IndexType = UnpromotedIndex->getType();
     const llvm::APSInt *KnownCount =
         C.getSValBuilder().getKnownValue(State, Count);
+    if (KnownCount && *KnownCount <= 0 && !ArrIsHeap)
+      return;
     const auto *CurrentFunction =
         dyn_cast<FunctionDecl>(C.getCurrentAnalysisDeclContext()->getDecl());
     bool InPostLoad =

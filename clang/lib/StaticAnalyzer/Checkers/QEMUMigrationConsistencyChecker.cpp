@@ -24,7 +24,13 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "clang/Basic/FileManager.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <cstdint>
@@ -44,6 +50,71 @@ static constexpr llvm::StringLiteral FlexibleVArrayRuleID =
     "qemu.migration-flex-varray-capacity";
 static constexpr llvm::StringLiteral PointerVArrayRuleID =
     "qemu.migration-pointer-varray-capacity";
+static constexpr llvm::StringLiteral IntegerWidthMismatchRuleID =
+    "qemu.migration-integer-width-mismatch";
+static constexpr llvm::StringLiteral SchemaCompatRuleID =
+    "qemu.migration-schema-compat";
+static constexpr llvm::StringLiteral MissingVMSDRuleID =
+    "qemu.migration-missing-vmsd";
+
+static std::string extractStringLiteral(const Expr *E) {
+  if (!E)
+    return "";
+  E = E->IgnoreParenImpCasts();
+  while (const auto *CE = dyn_cast<ConstantExpr>(E))
+    E = CE->getSubExpr()->IgnoreParenImpCasts();
+  if (const auto *SL = dyn_cast<StringLiteral>(E->IgnoreParenCasts()))
+    return SL->getString().str();
+  return "";
+}
+
+static std::optional<uint64_t> vmstateInfoExpectedBytes(const Expr *E) {
+  const VarDecl *Info = nullptr;
+  if (!E)
+    return std::nullopt;
+  const Expr *Cur = E->IgnoreParenImpCasts();
+  while (const auto *CE = dyn_cast<ConstantExpr>(Cur))
+    Cur = CE->getSubExpr()->IgnoreParenImpCasts();
+  if (const auto *UO = dyn_cast<UnaryOperator>(Cur))
+    if (UO->getOpcode() == UO_AddrOf)
+      Cur = UO->getSubExpr()->IgnoreParenImpCasts();
+  if (const auto *DRE = dyn_cast<DeclRefExpr>(Cur))
+    Info = dyn_cast<VarDecl>(DRE->getDecl());
+  if (!Info)
+    return std::nullopt;
+  StringRef Name = Info->getName();
+  if (Name == "vmstate_info_bool" || Name == "vmstate_info_int8" ||
+      Name == "vmstate_info_uint8" || Name == "vmstate_info_uint8_equal")
+    return 1;
+  if (Name == "vmstate_info_int16" || Name == "vmstate_info_uint16" ||
+      Name == "vmstate_info_uint16_equal")
+    return 2;
+  if (Name == "vmstate_info_int32" || Name == "vmstate_info_uint32" ||
+      Name == "vmstate_info_int32_equal" ||
+      Name == "vmstate_info_uint32_equal" || Name == "vmstate_info_int32_le")
+    return 4;
+  if (Name == "vmstate_info_int64" || Name == "vmstate_info_uint64" ||
+      Name == "vmstate_info_uint64_equal")
+    return 8;
+  return std::nullopt;
+}
+
+struct SchemaFieldEntry {
+  std::string Name;
+  uint64_t Flags = 0;
+  uint64_t Size = 0;
+  int64_t Num = 0;
+  int64_t VersionId = 0;
+  bool Conditional = false;
+  const Expr *DiagExpr = nullptr;
+};
+
+struct BaselineVMSDSchema {
+  std::string Name;
+  int64_t VersionId = 0;
+  int64_t MinVersionId = 0;
+  llvm::SmallVector<SchemaFieldEntry, 16> Fields;
+};
 
 static const InitListExpr *semanticInitList(const Expr *E) {
   if (!E)
@@ -1824,16 +1895,92 @@ class QEMUMigrationConsistencyChecker
   bool EnableInlineVArrayDiagnostics = false;
   bool EnableFlexibleVArrayDiagnostics = false;
   bool EnablePointerVArrayDiagnostics = false;
+  bool EnableMissingVMSDDiagnostics = false;
   std::string ReachablePointerVArrayDescriptions;
+  std::string BaselineSchemaManifest;
+  std::string DumpSchemaManifest;
+  mutable bool BaselineLoaded = false;
+  mutable llvm::StringMap<BaselineVMSDSchema> BaselineSchemas;
 
-  void report(const VarDecl *Description, const Expr *Where, StringRef Message,
+  void report(const NamedDecl *Anchor, const Expr *Where, StringRef Message,
               BugReporter &BR) const {
     const SourceManager &SM = BR.getSourceManager();
-    SourceLocation Location = SM.getExpansionLoc(Where->getExprLoc());
-    BR.EmitBasicReport(Description, this, "Inconsistent QEMU migration version",
+    SourceLocation Loc = Where ? SM.getExpansionLoc(Where->getExprLoc())
+                               : SM.getExpansionLoc(Anchor->getLocation());
+    SmallVector<SourceRange, 1> Ranges;
+    if (Where)
+      Ranges.push_back(Where->getSourceRange());
+    BR.EmitBasicReport(Anchor, this, "Inconsistent QEMU migration version",
                        "QEMU migration", Message,
-                       PathDiagnosticLocation(Location, SM),
-                       {Where->getSourceRange()});
+                       PathDiagnosticLocation(Loc, SM), Ranges);
+  }
+
+  void checkIntegerWidthMismatch(const VarDecl *Description,
+                                 const InitListExpr *Field,
+                                 BugReporter &BR) const {
+    ASTContext &Ctx = Description->getASTContext();
+    constexpr uint64_t VMSSingle = 0x001;
+    constexpr uint64_t VMSPointer = 0x002;
+    constexpr uint64_t VMSArray = 0x004;
+    constexpr uint64_t VMSStruct = 0x008;
+    constexpr uint64_t VMSBuffer = 0x020;
+    constexpr uint64_t VMSNoState = 0x080;
+    constexpr uint64_t VMSVBuffer = 0x100;
+    constexpr uint64_t VMSEnd = 0x20000;
+
+    std::optional<uint64_t> Flags =
+        unsignedIntegerValue(fieldInitializer(Field, "flags"), Ctx);
+    if (!Flags || (*Flags & (VMSEnd | VMSPointer | VMSStruct | VMSBuffer |
+                             VMSVBuffer)))
+      return;
+    VMStateFieldLayout Layout = fieldLayout(Field);
+    if (Layout == VMStateFieldLayout::ModernIndirect && (*Flags & VMSNoState))
+      return;
+
+    const Expr *InfoExpr = fieldInitializer(Field, "info");
+    std::optional<uint64_t> InfoBytes = vmstateInfoExpectedBytes(InfoExpr);
+    if (!InfoBytes)
+      return;
+
+    const Expr *OffsetExpr = fieldInitializer(Field, "offset");
+    const FieldDecl *Target = directOffsetField(OffsetExpr);
+    if (!Target || Target->getParent()->isUnion() || Target->isBitField())
+      return;
+
+    QualType MemberTy = Target->getType();
+    bool IsArrayElem = (*Flags & VMSArray) || isVArray(Layout, *Flags);
+    if (IsArrayElem) {
+      while (const ArrayType *AT = Ctx.getAsArrayType(MemberTy))
+        MemberTy = AT->getElementType();
+    } else if (!(*Flags & VMSSingle)) {
+      return;
+    }
+
+    if (!MemberTy->isIntegralOrEnumerationType())
+      return;
+
+    uint64_t MemberBytes = Ctx.getTypeSizeInChars(MemberTy).getQuantity();
+    const Expr *SizeExpr = fieldInitializer(Field, "size");
+    std::optional<uint64_t> WireBytesOpt = unsignedIntegerValue(SizeExpr, Ctx);
+    uint64_t WireBytes = WireBytesOpt.value_or(*InfoBytes);
+    if (*InfoBytes != WireBytes)
+      WireBytes = *InfoBytes;
+    if (WireBytes == MemberBytes)
+      return;
+
+    llvm::SmallString<256> Buffer;
+    llvm::raw_svector_ostream Message(Buffer);
+    Message << '[' << IntegerWidthMismatchRuleID << "] integer "
+            << (IsArrayElem ? "array element '" : "member '")
+            << Target->getName() << "' (size " << MemberBytes
+            << " bytes) in VMStateDescription '" << Description->getName()
+            << "' is migrated with "
+            << (WireBytes < MemberBytes ? "narrower" : "wider")
+            << " VMState width (" << WireBytes << " bytes); "
+            << (WireBytes < MemberBytes
+                    ? "upper bytes are truncated on save and stale on load"
+                    : "incoming load writes past the member");
+    report(Description, OffsetExpr ? OffsetExpr : Field, Message.str(), BR);
   }
 
   void checkField(const VarDecl *Description, const InitListExpr *Field,
@@ -1842,6 +1989,8 @@ class QEMUMigrationConsistencyChecker
     Field = semanticInitList(Field);
     if (!initializesRecord(Field, "VMStateField") || !Seen.insert(Field).second)
       return;
+
+    checkIntegerWidthMismatch(Description, Field, BR);
 
     const Expr *Predicate = fieldInitializer(Field, "field_exists");
     if (!isNullInitializer(Predicate, Description->getASTContext()))
@@ -2534,6 +2683,12 @@ class QEMUMigrationConsistencyChecker
     const Expr *Fields = fieldInitializer(Description, "fields");
     if (!Fields || isNullInitializer(Fields, Ctx))
       return;
+    if (!DumpSchemaManifest.empty())
+      dumpCurrentSchema(VD, Description, Fields, *Version,
+                        Minimum.value_or(0));
+    if (!BaselineSchemaManifest.empty())
+      checkBaselineSchemaCompatibility(VD, Description, Fields, *Version,
+                                       Minimum.value_or(0), BR);
     if (EnableInlineVArrayDiagnostics) {
       checkArrayCounts(VD, Fields, *Version, BR);
     }
@@ -2566,6 +2721,447 @@ class QEMUMigrationConsistencyChecker
     Visitor.TraverseStmt(const_cast<Expr *>(Fields));
   }
 
+  void ensureBaselineLoaded(ASTContext &Ctx) const {
+    if (BaselineLoaded || BaselineSchemaManifest.empty())
+      return;
+    BaselineLoaded = true;
+    auto &VFS =
+        Ctx.getSourceManager().getFileManager().getVirtualFileSystem();
+    auto BufOrErr = VFS.getBufferForFile(BaselineSchemaManifest);
+    if (!BufOrErr)
+      return;
+    StringRef Data = (*BufOrErr)->getBuffer();
+    SmallVector<StringRef, 64> Lines;
+    Data.split(Lines, '\n', -1, false);
+    for (StringRef RawLine : Lines) {
+      StringRef Line = RawLine.trim();
+      if (Line.empty() || Line.starts_with("#"))
+        continue;
+      SmallVector<StringRef, 10> Cols;
+      Line.split(Cols, '\t');
+      if (Cols.size() >= 4 && Cols[0] == "VMSD") {
+        int64_t Ver = 0, MinVer = 0;
+        if (Cols[2].getAsInteger(10, Ver) || Cols[3].getAsInteger(10, MinVer))
+          continue;
+        BaselineVMSDSchema &S = BaselineSchemas[Cols[1]];
+        S.Name = Cols[1].str();
+        S.VersionId = Ver;
+        S.MinVersionId = MinVer;
+        S.Fields.clear();
+      } else if (Cols.size() >= 8 && Cols[0] == "FIELD") {
+        auto It = BaselineSchemas.find(Cols[1]);
+        if (It == BaselineSchemas.end())
+          continue;
+        uint64_t Flags = 0, Size = 0;
+        int64_t Num = 0, FVer = 0, Cond = 0;
+        if (Cols[3].getAsInteger(10, Flags) || Cols[4].getAsInteger(10, Size) ||
+            Cols[5].getAsInteger(10, Num) || Cols[6].getAsInteger(10, FVer) ||
+            Cols[7].getAsInteger(10, Cond))
+          continue;
+        SchemaFieldEntry E;
+        E.Name = Cols[2].str();
+        E.Flags = Flags;
+        E.Size = Size;
+        E.Num = Num;
+        E.VersionId = FVer;
+        E.Conditional = (Cond != 0);
+        It->second.Fields.push_back(std::move(E));
+      }
+    }
+  }
+
+  bool extractCurrentSchemaFields(
+      const Expr *FieldsExpr, ASTContext &Ctx,
+      llvm::SmallVectorImpl<SchemaFieldEntry> &Out) const {
+    const InitListExpr *Fields = arrayInitializer(FieldsExpr);
+    if (!Fields)
+      return false;
+    constexpr uint64_t VMSEnd = 0x20000;
+    constexpr uint64_t VMSNoState = 0x080;
+    for (const Expr *Entry : Fields->inits()) {
+      const InitListExpr *Field = semanticInitList(Entry);
+      if (!initializesRecord(Field, "VMStateField"))
+        continue;
+      std::optional<uint64_t> Flags =
+          unsignedIntegerValue(fieldInitializer(Field, "flags"), Ctx);
+      if (!Flags)
+        return false;
+      if (*Flags & VMSEnd)
+        break;
+      VMStateFieldLayout Layout = fieldLayout(Field);
+      if (Layout == VMStateFieldLayout::ModernIndirect && (*Flags & VMSNoState))
+        continue;
+      if (isLegacyValidator(Field, *Flags, Ctx))
+        continue;
+      std::string FName = extractStringLiteral(fieldInitializer(Field, "name"));
+      if (FName.empty())
+        FName = "<anon>";
+      uint64_t FSize =
+          unsignedIntegerValue(fieldInitializer(Field, "size"), Ctx)
+              .value_or(0);
+      int64_t FNum =
+          integerValue(fieldInitializer(Field, "num"), Ctx).value_or(1);
+      int64_t FVer =
+          integerValue(fieldInitializer(Field, "version_id"), Ctx).value_or(0);
+      bool Cond = !isNullInitializer(fieldInitializer(Field, "field_exists"), Ctx);
+      SchemaFieldEntry E;
+      E.Name = std::move(FName);
+      E.Flags = *Flags;
+      E.Size = FSize;
+      E.Num = FNum;
+      E.VersionId = FVer;
+      E.Conditional = Cond;
+      E.DiagExpr = Field;
+      Out.push_back(std::move(E));
+    }
+    return true;
+  }
+
+  static std::string schemaManifestKey(const VarDecl *VD,
+                                       const InitListExpr *Description) {
+    std::string VName =
+        extractStringLiteral(fieldInitializer(Description, "name"));
+    if (VName.empty())
+      VName = VD->getName().str();
+    const SourceManager &SM = VD->getASTContext().getSourceManager();
+    StringRef File = SM.getFilename(SM.getExpansionLoc(VD->getLocation()));
+    std::string NormFile;
+    for (StringRef Anchor :
+         {"/target/", "/hw/", "/audio/", "/backends/", "/block/", "/chardev/",
+          "/crypto/", "/migration/", "/net/", "/scsi/", "/system/", "/ui/",
+          "/util/"}) {
+      size_t Pos = File.rfind(Anchor);
+      if (Pos != StringRef::npos) {
+        NormFile = File.substr(Pos + 1).str();
+        break;
+      }
+    }
+    if (NormFile.empty())
+      NormFile = llvm::sys::path::filename(File).str();
+    return NormFile + ":" + VD->getName().str() + ":" + VName;
+  }
+
+  void dumpCurrentSchema(const VarDecl *VD, const InitListExpr *Description,
+                         const Expr *FieldsExpr, int64_t Version,
+                         int64_t Minimum) const {
+    ASTContext &Ctx = VD->getASTContext();
+    std::string MKey = schemaManifestKey(VD, Description);
+    llvm::SmallVector<SchemaFieldEntry, 16> CurFields;
+    if (!extractCurrentSchemaFields(FieldsExpr, Ctx, CurFields))
+      return;
+    std::error_code EC;
+    llvm::raw_fd_ostream OS(DumpSchemaManifest, EC,
+                            llvm::sys::fs::OF_Append | llvm::sys::fs::OF_Text);
+    if (EC)
+      return;
+    OS << "VMSD\t" << MKey << "\t" << Version << "\t" << Minimum << "\n";
+    for (const SchemaFieldEntry &F : CurFields) {
+      OS << "FIELD\t" << MKey << "\t" << F.Name << "\t" << F.Flags << "\t"
+         << F.Size << "\t" << F.Num << "\t" << F.VersionId << "\t"
+         << (F.Conditional ? 1 : 0) << "\n";
+    }
+  }
+
+  void checkBaselineSchemaCompatibility(const VarDecl *VD,
+                                        const InitListExpr *Description,
+                                        const Expr *FieldsExpr, int64_t Version,
+                                        int64_t Minimum,
+                                        BugReporter &BR) const {
+    ensureBaselineLoaded(VD->getASTContext());
+    std::string VName = extractStringLiteral(fieldInitializer(Description, "name"));
+    if (VName.empty())
+      VName = VD->getName().str();
+    std::string MKey = schemaManifestKey(VD, Description);
+    auto It = BaselineSchemas.find(MKey);
+    if (It == BaselineSchemas.end())
+      It = BaselineSchemas.find(VName);
+    if (It == BaselineSchemas.end())
+      return;
+    const BaselineVMSDSchema &Base = It->second;
+    int64_t OldVer = Base.VersionId;
+    // Only check when current VMSD claims backward compatibility with OldVer!
+    if (Minimum > OldVer || Version < OldVer)
+      return;
+
+    ASTContext &Ctx = VD->getASTContext();
+    llvm::SmallVector<SchemaFieldEntry, 16> AllCur;
+    if (!extractCurrentSchemaFields(FieldsExpr, Ctx, AllCur))
+      return;
+
+    // Collect unconditional wire fields active at OldVer in baseline vs current.
+    llvm::SmallVector<const SchemaFieldEntry *, 16> BaseActive;
+    for (const SchemaFieldEntry &F : Base.Fields) {
+      if (F.Conditional)
+        return; // Bail out cleanly if baseline already used custom predicates
+      if (F.VersionId <= OldVer)
+        BaseActive.push_back(&F);
+    }
+
+    llvm::SmallVector<const SchemaFieldEntry *, 16> CurActive;
+    for (const SchemaFieldEntry &F : AllCur) {
+      if (F.Conditional)
+        return; // Custom field_exists may legitimately gate removed/old fields
+      if (F.VersionId <= OldVer)
+        CurActive.push_back(&F);
+    }
+
+    size_t MinLen = std::min(BaseActive.size(), CurActive.size());
+    for (size_t I = 0; I < MinLen; ++I) {
+      const SchemaFieldEntry &BF = *BaseActive[I];
+      const SchemaFieldEntry &CF = *CurActive[I];
+      if (BF.Name != CF.Name) {
+        // Was BF removed, or was CF inserted/reordered ahead of BF?
+        bool BFStillExists = llvm::any_of(CurActive, [&](const SchemaFieldEntry *X) {
+          return X->Name == BF.Name;
+        });
+        llvm::SmallString<256> Buf;
+        llvm::raw_svector_ostream Msg(Buf);
+        Msg << '[' << SchemaCompatRuleID << "] VMStateDescription '" << VName
+            << "' (version " << Version << ", minimum_version_id " << Minimum
+            << ") claims compatibility with baseline version " << OldVer
+            << ", but ";
+        if (!BFStillExists) {
+          Msg << "field '" << BF.Name
+              << "' was removed without raising minimum_version_id above "
+              << OldVer << " or guarding with field_exists";
+        } else {
+          Msg << "field '" << CF.Name << "' appears where baseline version "
+              << OldVer << " expects '" << BF.Name
+              << "' (reordered or inserted without version_id > " << OldVer
+              << ")";
+        }
+        report(VD, CF.DiagExpr ? CF.DiagExpr : Description, Msg.str(), BR);
+        return;
+      }
+      constexpr uint64_t VMSStruct = 0x008;
+      bool IsSubStruct = (BF.Flags & VMSStruct) || (CF.Flags & VMSStruct);
+      if ((!IsSubStruct && BF.Size > 0 && CF.Size > 0 && BF.Size != CF.Size) ||
+          (BF.Num > 0 && CF.Num > 0 && BF.Num != CF.Num)) {
+        llvm::SmallString<256> Buf;
+        llvm::raw_svector_ostream Msg(Buf);
+        Msg << '[' << SchemaCompatRuleID << "] VMStateDescription '" << VName
+            << "' (version " << Version << ", minimum_version_id " << Minimum
+            << ") claims compatibility with baseline version " << OldVer
+            << ", but field '" << CF.Name << "' changed wire layout from "
+            << BF.Num << "x" << BF.Size << " bytes to " << CF.Num << "x"
+            << CF.Size << " bytes without raising minimum_version_id above "
+            << OldVer;
+        report(VD, CF.DiagExpr ? CF.DiagExpr : Description, Msg.str(), BR);
+        return;
+      }
+    }
+
+    if (CurActive.size() < BaseActive.size()) {
+      const SchemaFieldEntry &Missing = *BaseActive[CurActive.size()];
+      llvm::SmallString<256> Buf;
+      llvm::raw_svector_ostream Msg(Buf);
+      Msg << '[' << SchemaCompatRuleID << "] VMStateDescription '" << VName
+          << "' (version " << Version << ", minimum_version_id " << Minimum
+          << ") claims compatibility with baseline version " << OldVer
+          << ", but trailing field '" << Missing.Name
+          << "' was removed without raising minimum_version_id above " << OldVer;
+      report(VD, Description, Msg.str(), BR);
+    } else if (CurActive.size() > BaseActive.size()) {
+      const SchemaFieldEntry &Added = *CurActive[BaseActive.size()];
+      llvm::SmallString<256> Buf;
+      llvm::raw_svector_ostream Msg(Buf);
+      Msg << '[' << SchemaCompatRuleID << "] VMStateDescription '" << VName
+          << "' (version " << Version << ", minimum_version_id " << Minimum
+          << ") claims compatibility with baseline version " << OldVer
+          << ", but new field '" << Added.Name << "' has version_id "
+          << Added.VersionId << " <= " << OldVer;
+      report(VD, Added.DiagExpr ? Added.DiagExpr : Description, Msg.str(), BR);
+    }
+  }
+
+  void checkMissingVMSDDevices(const TranslationUnitDecl *TU, ASTContext &Ctx,
+                               BugReporter &BR) const {
+    // Skip TUs that register migration state Imperatively via vmstate_register*
+    // or register_savevm*.
+    class ManualRegisterFinder : public DynamicRecursiveASTVisitor {
+    public:
+      bool HasManual = false;
+      bool VisitCallExpr(CallExpr *CE) override {
+        if (const FunctionDecl *Callee = CE->getDirectCallee()) {
+          if (Callee->getIdentifier()) {
+            StringRef N = Callee->getName();
+            if (N.starts_with("vmstate_register") ||
+                N.starts_with("register_savevm"))
+              HasManual = true;
+          }
+        }
+        return true;
+      }
+    } MRF;
+    MRF.TraverseDecl(const_cast<TranslationUnitDecl *>(TU));
+    if (MRF.HasManual)
+      return;
+
+    // Collect MMIO write callbacks and the struct fields they mutate.
+    llvm::DenseSet<const FunctionDecl *> MMIOWriteFns;
+    class OpsFinder : public DynamicRecursiveASTVisitor {
+    public:
+      llvm::DenseSet<const FunctionDecl *> &Out;
+      explicit OpsFinder(llvm::DenseSet<const FunctionDecl *> &O) : Out(O) {}
+      bool VisitInitListExpr(InitListExpr *ILE) override {
+        ILE = const_cast<InitListExpr *>(semanticInitList(ILE));
+        if (!initializesRecord(ILE, "MemoryRegionOps"))
+          return true;
+        for (StringRef K : {"write", "write_with_attrs"})
+          if (const FunctionDecl *Fn =
+                  referencedFunction(fieldInitializer(ILE, K)))
+            Out.insert(Fn->getCanonicalDecl());
+        return true;
+      }
+    } OF(MMIOWriteFns);
+    OF.TraverseDecl(const_cast<TranslationUnitDecl *>(TU));
+    if (MMIOWriteFns.empty())
+      return;
+
+    llvm::DenseMap<const RecordDecl *, const FieldDecl *> WritableDeviceStructs;
+    for (const Decl *D : TU->decls()) {
+      const auto *FD = dyn_cast<FunctionDecl>(D);
+      if (!FD || !FD->hasBody() || !MMIOWriteFns.contains(FD->getCanonicalDecl()))
+        continue;
+      class WriteVisitor : public DynamicRecursiveASTVisitor {
+      public:
+        llvm::DenseMap<const RecordDecl *, const FieldDecl *> &Out;
+        explicit WriteVisitor(
+            llvm::DenseMap<const RecordDecl *, const FieldDecl *> &O)
+            : Out(O) {}
+        void noteLHS(const Expr *LHS) {
+          if (!LHS)
+            return;
+          LHS = LHS->IgnoreParenImpCasts();
+          while (const auto *ASE = dyn_cast<ArraySubscriptExpr>(LHS))
+            LHS = ASE->getBase()->IgnoreParenImpCasts();
+          if (const auto *ME = dyn_cast<MemberExpr>(LHS)) {
+            if (const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl())) {
+              const auto *RD = cast<RecordDecl>(F->getParent()->getCanonicalDecl());
+              if (!RD->isUnion())
+                Out.try_emplace(RD, F->getCanonicalDecl());
+            }
+          }
+        }
+        bool VisitBinaryOperator(BinaryOperator *BO) override {
+          if (BO->isAssignmentOp())
+            noteLHS(BO->getLHS());
+          return true;
+        }
+      } WV(WritableDeviceStructs);
+      WV.TraverseStmt(FD->getBody());
+    }
+    if (WritableDeviceStructs.empty())
+      return;
+
+    // Inspect concrete QOM TypeInfo/TypeImpl definitions in this TU.
+    class TypeInfoVisitor : public DynamicRecursiveASTVisitor {
+      const QEMUMigrationConsistencyChecker &Checker;
+      ASTContext &Ctx;
+      const llvm::DenseMap<const RecordDecl *, const FieldDecl *> &Writable;
+      BugReporter &BR;
+      llvm::DenseSet<const InitListExpr *> Visited;
+
+    public:
+      TypeInfoVisitor(
+          const QEMUMigrationConsistencyChecker &C, ASTContext &Context,
+          const llvm::DenseMap<const RecordDecl *, const FieldDecl *> &W,
+          BugReporter &B)
+          : Checker(C), Ctx(Context), Writable(W), BR(B) {}
+
+      bool VisitVarDecl(VarDecl *VD) override {
+        if (!VD->hasInit())
+          return true;
+        class InnerInitVisitor : public DynamicRecursiveASTVisitor {
+        public:
+          TypeInfoVisitor &Parent;
+          const VarDecl *Anchor;
+          InnerInitVisitor(TypeInfoVisitor &P, const VarDecl *A)
+              : Parent(P), Anchor(A) {}
+          bool VisitInitListExpr(InitListExpr *ILE) override {
+            const InitListExpr *Sem = semanticInitList(ILE);
+            if (!Sem || !Parent.Visited.insert(Sem).second)
+              return true;
+            if (!initializesRecord(Sem, "TypeInfo") &&
+                !initializesRecord(Sem, "TypeImpl"))
+              return true;
+            Parent.inspectTypeInfo(Anchor, Sem);
+            return true;
+          }
+        } IV(*this, VD);
+        IV.TraverseStmt(VD->getInit());
+        return true;
+      }
+
+      void inspectTypeInfo(const VarDecl *Anchor, const InitListExpr *TI) {
+        if (std::optional<int64_t> Abs =
+                integerValue(fieldInitializer(TI, "abstract"), Ctx))
+          if (*Abs != 0)
+            return;
+        const Expr *InstSzExpr = fieldInitializer(TI, "instance_size");
+        if (!InstSzExpr)
+          return;
+        SizeofFinder SF;
+        SF.TraverseStmt(const_cast<Expr *>(InstSzExpr));
+        if (!SF.Found || !SF.Found->isArgumentType())
+          return;
+        const RecordDecl *StateRD =
+            SF.Found->getArgumentType()->getAsRecordDecl();
+        if (!StateRD)
+          return;
+        auto WIt = Writable.find(cast<RecordDecl>(StateRD->getCanonicalDecl()));
+        if (WIt == Writable.end())
+          return;
+
+        const FunctionDecl *ClassInit =
+            referencedFunction(fieldInitializer(TI, "class_init"));
+        if (!ClassInit)
+          return;
+        if (const FunctionDecl *Def = ClassInit->getDefinition())
+          ClassInit = Def;
+        if (!ClassInit->hasBody())
+          return;
+
+        class ClassInitChecker : public DynamicRecursiveASTVisitor {
+        public:
+          bool SetsVMSD = false;
+          bool ExplicitlyUnmigratable = false;
+          bool VisitBinaryOperator(BinaryOperator *BO) override {
+            if (BO->getOpcode() != BO_Assign)
+              return true;
+            if (const auto *ME =
+                    dyn_cast<MemberExpr>(BO->getLHS()->IgnoreParenImpCasts())) {
+              StringRef FN = ME->getMemberDecl()->getName();
+              if (FN == "vmsd")
+                SetsVMSD = true;
+              if (FN == "user_creatable" ||
+                  FN == "cannot_instantiate_with_device_add_yet")
+                ExplicitlyUnmigratable = true;
+            }
+            return true;
+          }
+        } CIC;
+        CIC.TraverseStmt(ClassInit->getBody());
+        if (CIC.SetsVMSD)
+          return;
+
+        std::string TypeName =
+            extractStringLiteral(fieldInitializer(TI, "name"));
+        if (TypeName.empty())
+          TypeName = StateRD->getName().str();
+        llvm::SmallString<256> Buf;
+        llvm::raw_svector_ostream Msg(Buf);
+        Msg << '[' << MissingVMSDRuleID << "] device '" << TypeName << "' ('"
+            << StateRD->getName() << "') mutates guest-writable state ('"
+            << WIt->second->getName()
+            << "') in an MMIO write callback but sets no dc->vmsd in '"
+            << ClassInit->getName() << "'";
+        Checker.report(Anchor, TI, Msg.str(), BR);
+      }
+    } TIV(*this, Ctx, WritableDeviceStructs, BR);
+    TIV.TraverseDecl(const_cast<TranslationUnitDecl *>(TU));
+  }
+
 public:
   void setEnableInlineVArrayDiagnostics(bool Enable) {
     EnableInlineVArrayDiagnostics = Enable;
@@ -2579,12 +3175,26 @@ public:
     EnablePointerVArrayDiagnostics = Enable;
   }
 
+  void setEnableMissingVMSDDiagnostics(bool Enable) {
+    EnableMissingVMSDDiagnostics = Enable;
+  }
+
   void setReachablePointerVArrayDescriptions(StringRef Descriptions) {
     ReachablePointerVArrayDescriptions = std::string(Descriptions);
   }
 
+  void setBaselineSchemaManifest(StringRef Path) {
+    BaselineSchemaManifest = std::string(Path);
+  }
+
+  void setDumpSchemaManifest(StringRef Path) {
+    DumpSchemaManifest = std::string(Path);
+  }
+
   void checkASTDecl(const TranslationUnitDecl *TU, AnalysisManager &Mgr,
                     BugReporter &BR) const {
+    if (EnableMissingVMSDDiagnostics)
+      checkMissingVMSDDevices(TU, Mgr.getASTContext(), BR);
     llvm::SmallVector<FlexibleAllocationContract, 4> Contracts;
     if (EnableFlexibleVArrayDiagnostics)
       Contracts = collectFlexibleAllocationContracts(TU, Mgr.getASTContext());
@@ -2638,9 +3248,18 @@ void ento::registerQEMUMigrationConsistencyChecker(CheckerManager &Mgr) {
   Checker->setEnablePointerVArrayDiagnostics(
       Mgr.getAnalyzerOptions().getCheckerBooleanOption(
           Checker, "EnablePointerVArrayDiagnostics"));
+  Checker->setEnableMissingVMSDDiagnostics(
+      Mgr.getAnalyzerOptions().getCheckerBooleanOption(
+          Checker, "EnableMissingVMSDDiagnostics"));
   Checker->setReachablePointerVArrayDescriptions(
       Mgr.getAnalyzerOptions().getCheckerStringOption(
           Checker, "ReachablePointerVArrayDescriptions"));
+  Checker->setBaselineSchemaManifest(
+      Mgr.getAnalyzerOptions().getCheckerStringOption(
+          Checker, "BaselineSchemaManifest"));
+  Checker->setDumpSchemaManifest(
+      Mgr.getAnalyzerOptions().getCheckerStringOption(
+          Checker, "DumpSchemaManifest"));
 }
 
 bool ento::shouldRegisterQEMUMigrationConsistencyChecker(
