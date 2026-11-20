@@ -418,10 +418,211 @@ public:
     loadManifest(Path, Mgr);
   }
 
+  void runGeneralTeardownAnalysis(const TranslationUnitDecl *TU,
+                                  AnalysisManager &Mgr,
+                                  BugReporter &BR) const {
+    const SourceManager &SM = Mgr.getSourceManager();
+    auto MainEntry = SM.getFileEntryRefForID(SM.getMainFileID());
+    if (!MainEntry)
+      return;
+    StringRef MainName = MainEntry->getName();
+    if (!MainName.contains("hw/") && !MainName.contains("test"))
+      return;
+
+    struct AsyncInit {
+      const FieldDecl *Field = nullptr;
+      const FunctionDecl *InitFn = nullptr;
+      const CallExpr *CreateCall = nullptr;
+      bool IsTimer = false;
+    };
+
+    llvm::DenseMap<const FieldDecl *, AsyncInit> CreatedFields;
+    llvm::DenseSet<const FieldDecl *> CleanedFields;
+    llvm::DenseMap<const RecordDecl *, const FunctionDecl *> TeardownByRecord;
+    llvm::SmallVector<const FunctionDecl *, 8> AllTeardowns;
+
+    auto ExtractField = [](const Expr *E) -> const FieldDecl * {
+      if (!E)
+        return nullptr;
+      E = E->IgnoreParenImpCasts();
+      if (const auto *UO = dyn_cast<UnaryOperator>(E))
+        if (UO->getOpcode() == UO_AddrOf || UO->getOpcode() == UO_Deref)
+          E = UO->getSubExpr()->IgnoreParenImpCasts();
+      if (const auto *ME = dyn_cast<MemberExpr>(E))
+        if (const auto *FD = dyn_cast<FieldDecl>(ME->getMemberDecl()))
+          return FD->getCanonicalDecl();
+      return nullptr;
+    };
+
+    class Collector : public DynamicRecursiveASTVisitor {
+    public:
+      const SourceManager &SM;
+      llvm::DenseMap<const FieldDecl *, AsyncInit> &CreatedFields;
+      llvm::DenseSet<const FieldDecl *> &CleanedFields;
+      llvm::SmallVector<const FunctionDecl *, 8> &AllTeardowns;
+      std::function<const FieldDecl *(const Expr *)> ExtractField;
+      const FunctionDecl *CurrentFn = nullptr;
+
+      Collector(const SourceManager &SM,
+                llvm::DenseMap<const FieldDecl *, AsyncInit> &CF,
+                llvm::DenseSet<const FieldDecl *> &ClF,
+                llvm::SmallVector<const FunctionDecl *, 8> &TD,
+                std::function<const FieldDecl *(const Expr *)> EF)
+          : SM(SM), CreatedFields(CF), CleanedFields(ClF), AllTeardowns(TD),
+            ExtractField(std::move(EF)) {}
+
+      bool TraverseFunctionDecl(FunctionDecl *FD) override {
+        const FunctionDecl *Prev = CurrentFn;
+        if (FD->doesThisDeclarationHaveABody())
+          CurrentFn = FD;
+        bool Res = DynamicRecursiveASTVisitor::TraverseFunctionDecl(FD);
+        CurrentFn = Prev;
+        return Res;
+      }
+
+      bool VisitBinaryOperator(BinaryOperator *BO) override {
+        if (BO->getOpcode() != BO_Assign)
+          return true;
+        // Detect teardown registration: dc->unrealize = fn, pcidc->exit = fn
+        if (const auto *ME = dyn_cast<MemberExpr>(ignore(BO->getLHS()))) {
+          StringRef MName = ME->getMemberDecl()->getName();
+          if (MName == "unrealize" || MName == "exit" ||
+              MName == "instance_finalize") {
+            if (const auto *FD =
+                    dyn_cast_or_null<FunctionDecl>(referencedValue(BO->getRHS())))
+              if (const FunctionDecl *Def = FD->getDefinition())
+                AllTeardowns.push_back(Def);
+          }
+        }
+        if (!CurrentFn ||
+            !SM.isInMainFile(SM.getExpansionLoc(BO->getBeginLoc())))
+          return true;
+        const FieldDecl *LHSField = ExtractField(BO->getLHS());
+        if (!LHSField)
+          return true;
+        const auto *CE = dyn_cast<CallExpr>(ignore(BO->getRHS()));
+        const FunctionDecl *Callee = CE ? CE->getDirectCallee() : nullptr;
+        if (!Callee || !Callee->getIdentifier())
+          return true;
+        StringRef CName = Callee->getName();
+        bool IsBH = (CName == "qemu_bh_new" || CName == "qemu_bh_new_full" ||
+                     CName == "qemu_bh_new_guarded" || CName == "aio_bh_new" ||
+                     CName == "aio_bh_new_full" ||
+                     CName == "aio_bh_new_guarded");
+        bool IsTimer = (CName == "timer_new_ns" || CName == "timer_new_us" ||
+                        CName == "timer_new_ms" || CName == "aio_timer_new" ||
+                        CName == "timer_new" || CName == "timer_new_full");
+        if (IsBH || IsTimer)
+          CreatedFields.try_emplace(LHSField,
+                                    AsyncInit{LHSField, CurrentFn, CE, IsTimer});
+        return true;
+      }
+
+      bool VisitUnaryOperator(UnaryOperator *UO) override {
+        // Handle g_clear_pointer(&s->bh, qemu_bh_delete) macro expansion, which
+        // takes the address of s->bh inside a statement expression that also
+        // calls qemu_bh_delete / timer_free.
+        if (UO->getOpcode() == UO_AddrOf && UO->getBeginLoc().isMacroID())
+          if (const FieldDecl *FD = ExtractField(UO->getSubExpr()))
+            CleanedFields.insert(FD);
+        return true;
+      }
+
+      bool VisitInitListExpr(InitListExpr *ILE) override {
+        const RecordDecl *RD = ILE->getType()->getAsRecordDecl();
+        if (!RD || (RD->getName() != "TypeInfo" && RD->getName() != "TypeImpl"))
+          return true;
+        unsigned Idx = 0;
+        for (const FieldDecl *FD : RD->fields()) {
+          if (FD->getName() == "instance_finalize" && Idx < ILE->getNumInits())
+            if (const auto *Fn = dyn_cast_or_null<FunctionDecl>(
+                    referencedValue(ILE->getInit(Idx))))
+              if (const FunctionDecl *Def = Fn->getDefinition())
+                AllTeardowns.push_back(Def);
+          ++Idx;
+        }
+        return true;
+      }
+
+      bool VisitCallExpr(CallExpr *CE) override {
+        const FunctionDecl *Callee = CE->getDirectCallee();
+        if (!Callee || !Callee->getIdentifier() || CE->getNumArgs() == 0)
+          return true;
+        StringRef CName = Callee->getName();
+        if (CName == "qemu_bh_delete" || CName == "timer_free") {
+          if (const FieldDecl *FD = ExtractField(CE->getArg(0)))
+            CleanedFields.insert(FD);
+          // Also handle pattern: qemu_bh_delete(local); where local was read from field
+        }
+        return true;
+      }
+    } Vis(SM, CreatedFields, CleanedFields, AllTeardowns, ExtractField);
+    Vis.TraverseDecl(const_cast<TranslationUnitDecl *>(TU));
+
+    if (AllTeardowns.empty() || CreatedFields.empty())
+      return;
+
+    // Map teardown functions to the device RecordDecl(s) they cast to or accept.
+    for (const FunctionDecl *TD : AllTeardowns) {
+      class RecordFinder : public DynamicRecursiveASTVisitor {
+      public:
+        llvm::SmallVector<const RecordDecl *, 4> Records;
+        bool VisitDeclStmt(DeclStmt *DS) override {
+          for (const Decl *D : DS->decls())
+            if (const auto *VD = dyn_cast<VarDecl>(D))
+              if (VD->getType()->isPointerType())
+                if (const RecordDecl *RD =
+                        VD->getType()->getPointeeType()->getAsRecordDecl())
+                  Records.push_back(cast<RecordDecl>(RD->getCanonicalDecl()));
+          return true;
+        }
+      } RF;
+      for (const ParmVarDecl *PV : TD->parameters())
+        if (PV->getType()->isPointerType())
+          if (const RecordDecl *RD =
+                  PV->getType()->getPointeeType()->getAsRecordDecl())
+            RF.Records.push_back(cast<RecordDecl>(RD->getCanonicalDecl()));
+      RF.TraverseStmt(const_cast<Stmt *>(TD->getBody()));
+      for (const RecordDecl *RD : RF.Records)
+        TeardownByRecord.try_emplace(RD, TD);
+    }
+
+    for (const auto &KV : CreatedFields) {
+      const FieldDecl *FD = KV.first;
+      const AsyncInit &AI = KV.second;
+      if (CleanedFields.contains(FD))
+        continue;
+      const auto *OwnerRD = cast<RecordDecl>(FD->getParent()->getCanonicalDecl());
+      auto TDIt = TeardownByRecord.find(OwnerRD);
+      if (TDIt == TeardownByRecord.end())
+        continue;
+      const FunctionDecl *TD = TDIt->second;
+      SourceLocation Loc = SM.getExpansionLoc(TD->getBody()->getBeginLoc());
+      if (!SM.isInMainFile(Loc))
+        continue;
+      llvm::SmallString<256> Msg;
+      llvm::raw_svector_ostream OS(Msg);
+      OS << "[qemu.async-teardown.missing-"
+         << (AI.IsTimer ? "timer-free" : "bh-delete") << "] teardown '"
+         << TD->getName() << "' does not call '"
+         << (AI.IsTimer ? "timer_free" : "qemu_bh_delete") << "()' on '"
+         << OwnerRD->getName() << "::" << FD->getName()
+         << "' (allocated in '" << AI.InitFn->getName()
+         << "'), risking use-after-free or leak on hot-unplug "
+            "[rank 8 guest-kernel sink=uaf score=8]";
+      BR.EmitBasicReport(TD, this, "Async callback survives device teardown",
+                         "QEMU asynchronous lifetime", OS.str(),
+                         PathDiagnosticLocation(Loc, SM),
+                         {AI.CreateCall->getSourceRange()});
+    }
+  }
+
   void checkASTDecl(const TranslationUnitDecl *TU, AnalysisManager &Mgr,
                     BugReporter &BR) const {
-    if (SummaryManifest.empty() || Protocols.empty())
+    if (SummaryManifest.empty() || Protocols.empty()) {
+      runGeneralTeardownAnalysis(TU, Mgr, BR);
       return;
+    }
     const SourceManager &SM = Mgr.getSourceManager();
     FileID Main = SM.getMainFileID();
     bool Invalid = false;

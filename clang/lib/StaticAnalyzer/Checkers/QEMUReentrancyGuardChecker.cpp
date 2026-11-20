@@ -459,9 +459,309 @@ public:
     loadManifest(Path, Mgr);
   }
 
+  void runGeneralReentrancyChecks(const TranslationUnitDecl *TU,
+                                  AnalysisManager &Mgr,
+                                  BugReporter &BR) const {
+    const SourceManager &SM = Mgr.getSourceManager();
+    auto MainFile = SM.getFileEntryRefForID(SM.getMainFileID());
+    if (!MainFile)
+      return;
+    StringRef MainName = MainFile->getName();
+    if (!MainName.contains("hw/") && !MainName.contains("test"))
+      return;
+    if (MainName.contains("hw/core/") || MainName.contains("vhost") ||
+        MainName.contains("dataplane"))
+      return;
+
+    // Collect all functions in the TU and whether they call DMA / guest-memory
+    // publication APIs, plus whether the TU defines a VirtIODevice subclass
+    // and which MemReentrancyGuard fields are read/used outside BH creation.
+    llvm::DenseMap<const FunctionDecl *, bool> DirectDmaFn;
+    llvm::DenseMap<const FunctionDecl *,
+                   llvm::SmallVector<const FunctionDecl *, 4>>
+        Callees;
+    llvm::DenseMap<const FieldDecl *, unsigned> GuardFieldUses;
+    bool IsVirtioDeviceTU = false;
+
+    class PreScan : public DynamicRecursiveASTVisitor {
+    public:
+      llvm::DenseMap<const FunctionDecl *, bool> &DirectDmaFn;
+      llvm::DenseMap<const FunctionDecl *,
+                     llvm::SmallVector<const FunctionDecl *, 4>> &Callees;
+      llvm::DenseMap<const FieldDecl *, unsigned> &GuardFieldUses;
+      bool &IsVirtioDeviceTU;
+      const FunctionDecl *CurFn = nullptr;
+
+      PreScan(llvm::DenseMap<const FunctionDecl *, bool> &D,
+              llvm::DenseMap<const FunctionDecl *,
+                             llvm::SmallVector<const FunctionDecl *, 4>> &C,
+              llvm::DenseMap<const FieldDecl *, unsigned> &G, bool &V)
+          : DirectDmaFn(D), Callees(C), GuardFieldUses(G),
+            IsVirtioDeviceTU(V) {}
+
+      bool TraverseFunctionDecl(FunctionDecl *FD) override {
+        const FunctionDecl *Prev = CurFn;
+        if (FD->doesThisDeclarationHaveABody())
+          CurFn = FD->getCanonicalDecl();
+        bool Res = DynamicRecursiveASTVisitor::TraverseFunctionDecl(FD);
+        CurFn = Prev;
+        return Res;
+      }
+
+      bool VisitMemberExpr(MemberExpr *ME) override {
+        if (const auto *FD = dyn_cast<FieldDecl>(ME->getMemberDecl()))
+          if (FD->getName() == "mem_reentrancy_guard")
+            ++GuardFieldUses[FD->getCanonicalDecl()];
+        return true;
+      }
+
+      bool VisitCallExpr(CallExpr *CE) override {
+        const FunctionDecl *Callee = CE->getDirectCallee();
+        if (!Callee || !Callee->getIdentifier())
+          return true;
+        StringRef N = Callee->getName();
+        if (N == "virtio_init" || N == "virtio_add_queue")
+          IsVirtioDeviceTU = true;
+        if (CurFn) {
+          if (const FunctionDecl *Def = Callee->getDefinition())
+            Callees[CurFn].push_back(Def->getCanonicalDecl());
+          if (N.starts_with("dma_memory_") || N.starts_with("pci_dma_") ||
+              N.starts_with("dma_buf_") || N.starts_with("address_space_") ||
+              N.starts_with("virtqueue_push") ||
+              N.starts_with("virtqueue_fill") ||
+              N.starts_with("virtqueue_flush") || N == "ide_set_irq" ||
+              (N.starts_with("st") && N.ends_with("_dma")) ||
+              (N.starts_with("ld") && N.ends_with("_dma")))
+            DirectDmaFn[CurFn] = true;
+        }
+        return true;
+      }
+    } PS(DirectDmaFn, Callees, GuardFieldUses, IsVirtioDeviceTU);
+    PS.TraverseDecl(const_cast<TranslationUnitDecl *>(TU));
+
+    auto ReachesDMA = [&](const FunctionDecl *Start) -> bool {
+      if (!Start)
+        return false;
+      Start = Start->getCanonicalDecl();
+      llvm::DenseSet<const FunctionDecl *> Visited;
+      llvm::SmallVector<const FunctionDecl *, 8> Work{Start};
+      while (!Work.empty()) {
+        const FunctionDecl *F = Work.pop_back_val();
+        if (!Visited.insert(F).second)
+          continue;
+        if (DirectDmaFn.lookup(F))
+          return true;
+        if (Visited.size() > 24)
+          break;
+        for (const FunctionDecl *C : Callees[F])
+          Work.push_back(C);
+      }
+      return false;
+    };
+
+    class BHScan : public DynamicRecursiveASTVisitor {
+    public:
+      const QEMUReentrancyGuardChecker *Chk;
+      const SourceManager &SM;
+      BugReporter &BR;
+      const llvm::DenseMap<const FieldDecl *, unsigned> &GuardFieldUses;
+      bool IsVirtioDeviceTU;
+      std::function<bool(const FunctionDecl *)> ReachesDMA;
+      const FunctionDecl *CurFn = nullptr;
+
+      BHScan(const QEMUReentrancyGuardChecker *Chk, const SourceManager &SM,
+             BugReporter &BR,
+             const llvm::DenseMap<const FieldDecl *, unsigned> &G, bool V,
+             std::function<bool(const FunctionDecl *)> RD)
+          : Chk(Chk), SM(SM), BR(BR), GuardFieldUses(G), IsVirtioDeviceTU(V),
+            ReachesDMA(std::move(RD)) {}
+
+      bool TraverseFunctionDecl(FunctionDecl *FD) override {
+        const FunctionDecl *Prev = CurFn;
+        if (FD->doesThisDeclarationHaveABody())
+          CurFn = FD;
+        bool Res = DynamicRecursiveASTVisitor::TraverseFunctionDecl(FD);
+        CurFn = Prev;
+        return Res;
+      }
+
+      static const FunctionDecl *extractCallback(const Expr *E) {
+        if (!E)
+          return nullptr;
+        E = E->IgnoreParenCasts();
+        if (const auto *UO = dyn_cast<UnaryOperator>(E))
+          if (UO->getOpcode() == UO_AddrOf)
+            E = UO->getSubExpr()->IgnoreParenCasts();
+        if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
+          if (const auto *FD = dyn_cast<FunctionDecl>(DRE->getDecl()))
+            return FD->getDefinition() ? FD->getDefinition() : FD;
+        return nullptr;
+      }
+
+      bool VisitCallExpr(CallExpr *CE) override {
+        if (!CurFn || !SM.isInMainFile(SM.getExpansionLoc(CE->getBeginLoc())))
+          return true;
+        const FunctionDecl *Callee = CE->getDirectCallee();
+        if (!Callee || !Callee->getIdentifier())
+          return true;
+        StringRef N = Callee->getName();
+
+        // Handle both direct calls (qemu_bh_new / qemu_bh_new_guarded /
+        // aio_bh_new / aio_bh_new_guarded) and QEMU header macro expansions to
+        // qemu_bh_new_full(cb, opaque, name, guard) /
+        // aio_bh_new_full(ctx, cb, opaque, name, guard).
+        unsigned CbIdx = ~0u;
+        const Expr *GuardArgRaw = nullptr;
+        bool IsUnguardedCall = false;
+
+        if (N == "qemu_bh_new" && CE->getNumArgs() >= 2) {
+          CbIdx = 0;
+          IsUnguardedCall = true;
+        } else if (N == "aio_bh_new" && CE->getNumArgs() >= 3) {
+          CbIdx = 1;
+          IsUnguardedCall = true;
+        } else if (N == "qemu_bh_new_guarded" && CE->getNumArgs() >= 3) {
+          CbIdx = 0;
+          GuardArgRaw = CE->getArg(2);
+        } else if (N == "aio_bh_new_guarded" && CE->getNumArgs() >= 4) {
+          CbIdx = 1;
+          GuardArgRaw = CE->getArg(3);
+        } else if (N == "qemu_bh_new_full" && CE->getNumArgs() >= 4) {
+          CbIdx = 0;
+          const Expr *G = CE->getArg(3)->IgnoreParenCasts();
+          if (G->isNullPointerConstant(Callee->getASTContext(),
+                                       Expr::NPC_ValueDependentIsNotNull))
+            IsUnguardedCall = true;
+          else
+            GuardArgRaw = CE->getArg(3);
+        } else if (N == "aio_bh_new_full" && CE->getNumArgs() >= 5) {
+          CbIdx = 1;
+          const Expr *G = CE->getArg(4)->IgnoreParenCasts();
+          if (G->isNullPointerConstant(Callee->getASTContext(),
+                                       Expr::NPC_ValueDependentIsNotNull))
+            IsUnguardedCall = true;
+          else
+            GuardArgRaw = CE->getArg(4);
+        } else {
+          return true;
+        }
+
+        // Rule RG2: unguarded qemu_bh_new / aio_bh_new in hw/ reaching DMA.
+        if (IsUnguardedCall) {
+          const FunctionDecl *Cb = extractCallback(CE->getArg(CbIdx));
+          if (Cb && ReachesDMA(Cb)) {
+            SourceLocation Loc = SM.getExpansionLoc(CE->getBeginLoc());
+            std::string Msg =
+                ("[qemu.reentrancy.unguarded-hw-bh] '" + N +
+                 "()' registers bottom half '" + Cb->getName() +
+                 "' without a MemReentrancyGuard while '" + Cb->getName() +
+                 "' reaches guest DMA, permitting BH->DMA->MMIO reentrancy "
+                 "[rank 8 guest-kernel sink=uaf score=8]")
+                    .str();
+            BR.EmitBasicReport(CurFn, Chk, "Unguarded device bottom half",
+                               "QEMU reentrancy", Msg,
+                               PathDiagnosticLocation(Loc, SM),
+                               {CE->getSourceRange()});
+          }
+          return true;
+        }
+
+        if (!GuardArgRaw)
+          return true;
+        const Expr *GuardArg = GuardArgRaw->IgnoreParenImpCasts();
+        if (const auto *UO = dyn_cast<UnaryOperator>(GuardArg))
+          if (UO->getOpcode() == UO_AddrOf)
+            GuardArg = UO->getSubExpr()->IgnoreParenImpCasts();
+        const auto *ME = dyn_cast<MemberExpr>(GuardArg);
+        const auto *FD = ME ? dyn_cast<FieldDecl>(ME->getMemberDecl()) : nullptr;
+        if (!FD || FD->getName() != "mem_reentrancy_guard")
+          return true;
+        const RecordDecl *OwnerRD = FD->getParent();
+        SourceLocation Loc = SM.getExpansionLoc(CE->getBeginLoc());
+
+        // RG1a: non-DeviceState MemReentrancyGuard struct field never checked.
+        if (OwnerRD && OwnerRD->getName() != "DeviceState" &&
+            GuardFieldUses.lookup(FD->getCanonicalDecl()) <= 2) {
+          std::string Msg =
+              ("[qemu.reentrancy.dead-guard] '" + N + "()' passes '&" +
+               OwnerRD->getName() + "::mem_reentrancy_guard', which is not "
+               "DeviceState::mem_reentrancy_guard and is never checked on "
+               "MMIO dispatch [rank 9 guest-kernel sink=oob score=8]")
+                  .str();
+          BR.EmitBasicReport(CurFn, Chk, "Dead MemReentrancyGuard in BH",
+                             "QEMU reentrancy", Msg,
+                             PathDiagnosticLocation(Loc, SM),
+                             {CE->getSourceRange()});
+          return true;
+        }
+
+        // RG1b: VirtIODevice BH passing VirtIODevice's own DeviceState guard
+        // instead of the transport proxy guard (qdev_get_parent_bus).
+        bool UsesParentBus = false;
+        bool ReferencesIDEDev = false;
+        class BusCheck : public DynamicRecursiveASTVisitor {
+        public:
+          bool FoundBus = false;
+          bool FoundIDE = false;
+          bool VisitCallExpr(CallExpr *C) override {
+            if (const FunctionDecl *F = C->getDirectCallee())
+              if (F->getIdentifier() &&
+                  (F->getName() == "qdev_get_parent_bus" ||
+                   F->getName().contains("parent_bus")))
+                FoundBus = true;
+            return true;
+          }
+          bool VisitDeclRefExpr(DeclRefExpr *DRE) override {
+            if (DRE->getType().getAsString().find("IDEDevice") !=
+                std::string::npos)
+              FoundIDE = true;
+            return true;
+          }
+        } BC;
+        BC.TraverseStmt(const_cast<Expr *>(GuardArg));
+        UsesParentBus = BC.FoundBus;
+        ReferencesIDEDev = BC.FoundIDE;
+
+        if (IsVirtioDeviceTU && !UsesParentBus) {
+          std::string Msg =
+              ("[qemu.reentrancy.wrong-virtio-guard] '" + N +
+               "()' passes VirtIODevice's own MemReentrancyGuard instead of "
+               "the VirtIO transport proxy guard (qdev_get_parent_bus()->"
+               "parent->mem_reentrancy_guard), leaving transport BAR MMIO "
+               "unguarded during BH DMA [rank 8 guest-kernel sink=abort "
+               "score=6]")
+                  .str();
+          BR.EmitBasicReport(CurFn, Chk,
+                             "Wrong-owner VirtIO MemReentrancyGuard",
+                             "QEMU reentrancy", Msg,
+                             PathDiagnosticLocation(Loc, SM),
+                             {CE->getSourceRange()});
+          return true;
+        }
+
+        // RG1c: Bus-child IDEDevice guard (&DEVICE(dev)->mem_reentrancy_guard)
+        // when HBA parent owns the MMIO/PIO MemoryRegions.
+        if (ReferencesIDEDev && !UsesParentBus) {
+          std::string Msg =
+              ("[qemu.reentrancy.child-bus-guard] '" + N +
+               "()' passes child IDEDevice's guard instead of the HBA "
+               "controller DeviceState guard that owns the IDE/AHCI BARs "
+               "[rank 8 guest-kernel sink=oob score=8]")
+                  .str();
+          BR.EmitBasicReport(CurFn, Chk,
+                             "Child-device MemReentrancyGuard bypasses HBA",
+                             "QEMU reentrancy", Msg,
+                             PathDiagnosticLocation(Loc, SM),
+                             {CE->getSourceRange()});
+        }
+        return true;
+      }
+    } BS(this, SM, BR, GuardFieldUses, IsVirtioDeviceTU, ReachesDMA);
+    BS.TraverseDecl(const_cast<TranslationUnitDecl *>(TU));
+  }
+
   void checkASTDecl(const TranslationUnitDecl *TU, AnalysisManager &Mgr,
                     BugReporter &BR) const {
-    (void)BR;
     EntryProtocols.clear();
     for (ReentrancyProtocol &Protocol :
          const_cast<llvm::SmallVector<ReentrancyProtocol, 4> &>(Protocols)) {
@@ -472,8 +772,10 @@ public:
       Protocol.GuardFieldDecl = nullptr;
       Protocol.Resolved = false;
     }
-    if (SummaryManifest.empty() || Protocols.empty())
+    if (SummaryManifest.empty() || Protocols.empty()) {
+      runGeneralReentrancyChecks(TU, Mgr, BR);
       return;
+    }
 
     const SourceManager &SM = Mgr.getSourceManager();
     FileID Main = SM.getMainFileID();

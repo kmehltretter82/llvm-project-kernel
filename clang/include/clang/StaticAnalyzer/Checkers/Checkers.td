@@ -775,6 +775,11 @@ def QEMUDeviceLifecycleChecker : Checker<"DeviceLifecycle">,
   HelpText<"Check AST-level QEMU QOM/qdev realize, errp, and teardown lifecycle invariants">,
   Documentation<NotDocumented>;
 
+
+def QEMUGuestReachableAbortChecker : Checker<"GuestReachableAbort">,
+  HelpText<"Report assertions and aborts that guest-controlled input can trigger">,
+  Documentation<NotDocumented>;
+
 } // end "alpha.qemu" 
 
 //===----------------------------------------------------------------------===//

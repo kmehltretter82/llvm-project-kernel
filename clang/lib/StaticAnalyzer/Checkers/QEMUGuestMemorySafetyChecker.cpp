@@ -191,6 +191,8 @@ enum class InputClass {
   Migration,
   Network,
   DiskImage,
+  ProtocolClient,
+  GuestUser,
   Virtio,
   Virtqueue,
   PCIConfig,
@@ -426,6 +428,10 @@ static StringRef inputClassName(InputClass Source) {
     return "network receive";
   case InputClass::DiskImage:
     return "disk-image read";
+  case InputClass::ProtocolClient:
+    return "protocol-client";
+  case InputClass::GuestUser:
+    return "guest-user";
   case InputClass::Virtio:
     return "virtio configuration";
   case InputClass::Virtqueue:
@@ -2448,7 +2454,12 @@ class QEMUGuestMemorySafetyChecker
   struct BufferSource {
     unsigned BufferArgument;
     InputClass Source;
-    enum SuccessKind { Always, ReturnZero, ReturnEqualsArgument } Success;
+    enum SuccessKind {
+      Always,
+      ReturnZero,
+      ReturnNonNegative,
+      ReturnEqualsArgument
+    } Success;
     unsigned CompareArgument = 0;
   };
 
@@ -2457,7 +2468,9 @@ class QEMUGuestMemorySafetyChecker
         FD->getName() != Name ||
         !isIntegerWidth(FD->getReturnType(), 32, FD->getASTContext()))
       return false;
-    StringRef ObjectType = Name == "blk_pread" ? "BlockBackend" : "BdrvChild";
+    StringRef ObjectType =
+        (Name == "blk_pread" || Name == "blk_co_pread") ? "BlockBackend"
+                                                        : "BdrvChild";
     return isNamedRecordPointer(FD->getParamDecl(0)->getType(), ObjectType) &&
            isIntegerWidth(FD->getParamDecl(1)->getType(), 64,
                           FD->getASTContext()) &&
@@ -2631,9 +2644,19 @@ class QEMUGuestMemorySafetyChecker
       return BufferSource{1, InputClass::Migration, BufferSource::Always};
     if ((isDirectBlockRead(FD, "bdrv_pread") ||
          isDirectBlockRead(FD, "bdrv_co_pread") ||
-         isDirectBlockRead(FD, "blk_pread")) &&
+         isDirectBlockRead(FD, "blk_pread") ||
+         isDirectBlockRead(FD, "blk_co_pread")) &&
         Call.getNumArgs() == 5)
       return BufferSource{3, InputClass::DiskImage, BufferSource::ReturnZero};
+    if ((Name == "nbd_read" || Name == "nbd_read16" || Name == "nbd_read32" ||
+         Name == "nbd_read64" || Name == "qio_channel_read_all") &&
+        Call.getNumArgs() >= 2)
+      return BufferSource{1, InputClass::ProtocolClient,
+                          BufferSource::ReturnZero};
+    if ((Name == "qio_channel_read" || Name == "qio_channel_read_all_eof") &&
+        Call.getNumArgs() >= 3)
+      return BufferSource{1, InputClass::ProtocolClient,
+                          BufferSource::ReturnNonNegative};
     return std::nullopt;
   }
 
@@ -2740,6 +2763,10 @@ class QEMUGuestMemorySafetyChecker
       return "network";
     case InputClass::DiskImage:
       return "disk-image";
+    case InputClass::ProtocolClient:
+      return "protocol-client";
+    case InputClass::GuestUser:
+      return "guest-user";
     case InputClass::Virtio:
       return "virtio-config";
     case InputClass::Virtqueue:
@@ -2759,9 +2786,11 @@ class QEMUGuestMemorySafetyChecker
     case InputClass::Migration:
       return "migration";
     case InputClass::Network:
+    case InputClass::ProtocolClient:
       return "packet";
     case InputClass::DMA:
     case InputClass::DiskImage:
+    case InputClass::GuestUser:
     case InputClass::Virtio:
     case InputClass::Virtqueue:
     case InputClass::DeviceRequest:
@@ -12508,12 +12537,17 @@ public:
     ProgramStateRef Failure;
     if (Source->Success != BufferSource::Always) {
       SVal Expected;
-      if (Source->Success == BufferSource::ReturnZero)
+      BinaryOperatorKind PredOp = BO_EQ;
+      if (Source->Success == BufferSource::ReturnZero) {
         Expected = C.getSValBuilder().makeZeroVal(FD->getReturnType());
-      else
+      } else if (Source->Success == BufferSource::ReturnNonNegative) {
+        Expected = C.getSValBuilder().makeZeroVal(FD->getReturnType());
+        PredOp = BO_GE;
+      } else {
         Expected = Call.getArgSVal(Source->CompareArgument);
+      }
       std::optional<BoundStates> Result = compare(
-          Success, Call.getReturnValue(), BO_EQ, Expected, C.getSValBuilder());
+          Success, Call.getReturnValue(), PredOp, Expected, C.getSValBuilder());
       if (!Result)
         return;
       Success = Result->Safe;
@@ -12524,10 +12558,18 @@ public:
     if (!Success)
       return;
 
-    std::optional<SVal> Pointee =
-        pointeeValue(Success, Call.getArgSVal(Source->BufferArgument));
-    if (!Pointee)
+    SVal BufArg = Call.getArgSVal(Source->BufferArgument);
+    if (const MemRegion *BufReg = BufArg.getAsRegion()) {
+      const MemRegion *BaseReg = BufReg->StripCasts()->getBaseRegion();
+      Success = Success->set<QEMUInputBufferClasses>(
+          BaseReg, static_cast<unsigned>(Source->Source));
+    }
+
+    std::optional<SVal> Pointee = pointeeValue(Success, BufArg);
+    if (!Pointee) {
+      C.addTransition(Success);
       return;
+    }
     ProgramStateRef Tainted = addInputTaint(Success, *Pointee, Source->Source);
     const NoteTag *Tag = sourceNote(C, Tainted, *Pointee, Source->Source,
                                     "populated guest-controlled data here");
@@ -12605,6 +12647,28 @@ public:
     }
     if (modelCallbackBufferLoad(Cast, C))
       return;
+    if (Cast->getType()->isIntegralOrEnumerationType()) {
+      if (const MemRegion *LoadReg =
+              C.getSVal(Cast->getSubExpr()).getAsRegion()) {
+        const MemRegion *BaseReg = LoadReg->StripCasts()->getBaseRegion();
+        if (const unsigned *BufCls =
+                C.getState()->get<QEMUInputBufferClasses>(BaseReg)) {
+          SVal Val = C.getSVal(Cast);
+          if (!Val.isUnknownOrUndef() && !taint::isTainted(C.getState(), Val) &&
+              *BufCls <= static_cast<unsigned>(InputClass::Mixed)) {
+            InputClass SrcCls = static_cast<InputClass>(*BufCls);
+            ProgramStateRef State = addInputTaint(C.getState(), Val, SrcCls);
+            if (State != C.getState()) {
+              const NoteTag *Tag =
+                  sourceNote(C, State, Val, SrcCls,
+                             "buffer field supplies untrusted input");
+              C.addTransition(State, Tag);
+              return;
+            }
+          }
+        }
+      }
+    }
     std::optional<PersistentFieldInfo> Persistent =
         persistentGuestField(Cast->getSubExpr());
     if (!Persistent)

@@ -129,6 +129,7 @@ add_clang_library(clangStaticAnalyzerCheckers
   QEMUMigratedIndexChecker.cpp
   QEMUMigrationLifecycleChecker.cpp
   QEMUDeviceLifecycleChecker.cpp
+  QEMUGuestReachableAbortChecker.cpp
   QEMUStableCountFieldsChecker.cpp
   QEMUReentrancyGuardChecker.cpp
   QEMUResourceLifetimeChecker.cpp
