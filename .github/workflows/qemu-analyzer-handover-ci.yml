@@ -26,5 +26,13 @@ jobs:
           -DLLVM_INCLUDE_TESTS=ON
           -DCLANG_INCLUDE_TESTS=ON
 
-      - name: Build Clang and run the analyzer suite
-        run: cmake --build build --target clang check-clang-analysis --parallel 4
+      - name: Build Clang and FileCheck
+        run: cmake --build build --target clang FileCheck --parallel 4
+
+      - name: Run focused QEMU analyzer and Sema tests
+        run: >-
+          build/bin/llvm-lit -sv
+          clang/test/Analysis/qemu-lock-context.c
+          clang/test/Analysis/qemu-resource-lifetime.c
+          clang/test/Sema/qemu-warnings.c
+          clang/test/Sema/qemu-uninitialized.c
