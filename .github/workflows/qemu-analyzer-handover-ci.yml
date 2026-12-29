@@ -1,0 +1,30 @@
+name: QEMU analyzer handover verification
+
+on:
+  push:
+    branches:
+      - qemu-v6-analyzer-handover-ci
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-clang-analysis:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure LLVM and Clang
+        run: >-
+          cmake -G Ninja -S llvm -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DLLVM_ENABLE_ASSERTIONS=ON
+          -DLLVM_ENABLE_PROJECTS=clang
+          -DLLVM_TARGETS_TO_BUILD=X86
+          -DLLVM_INCLUDE_TESTS=ON
+          -DCLANG_INCLUDE_TESTS=ON
+
+      - name: Build Clang and run the analyzer suite
+        run: cmake --build build --target clang check-clang-analysis --parallel 4
