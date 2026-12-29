@@ -82,6 +82,17 @@ static CallRole classify(StringRef Name) {
       .Default(CallRole::None);
 }
 
+/// Is this call part of the body of a modelled primitive?  The primitive
+/// itself is counted; its inlined body must not count a second time.
+static bool insidePrimitive(const CheckerContext &C) {
+  for (const StackFrame *SF = C.getStackFrame(); SF; SF = SF->getParent()) {
+    const auto *FD = dyn_cast<FunctionDecl>(SF->getDecl());
+    if (FD && FD->getIdentifier() && classify(FD->getName()) != CallRole::None)
+      return true;
+  }
+  return false;
+}
+
 static const FunctionDecl *getCallee(const CallEvent &Call) {
   const auto *FD = dyn_cast_or_null<FunctionDecl>(Call.getDecl());
   if (!FD || !FD->getIdentifier() || !FD->getDeclContext()->isFileContext())
@@ -270,7 +281,7 @@ static bool isKVMKernelIRQChipRegion(const MemRegion *Region) {
 void QEMULockContextChecker::checkPreCall(const CallEvent &Call,
                                           CheckerContext &C) const {
   const FunctionDecl *FD = getCallee(Call);
-  if (!FD)
+  if (!FD || insidePrimitive(C))
     return;
   CallRole Role = classify(FD->getName());
   ProgramStateRef State = C.getState();
@@ -353,7 +364,7 @@ void QEMULockContextChecker::checkPreCall(const CallEvent &Call,
 void QEMULockContextChecker::checkPostCall(const CallEvent &Call,
                                            CheckerContext &C) const {
   const FunctionDecl *FD = getCallee(Call);
-  if (!FD)
+  if (!FD || insidePrimitive(C))
     return;
   ProgramStateRef State = C.getState();
 
@@ -454,6 +465,9 @@ void QEMULockContextChecker::checkBind(SVal Loc, SVal Val, const Stmt *S,
 
 void QEMULockContextChecker::checkEndFunction(const ReturnStmt *RS,
                                               CheckerContext &C) const {
+  // An inlined callee returns with whatever its caller holds.
+  if (!C.inTopFrame())
+    return;
   ProgramStateRef State = C.getState();
   ProgramStateRef ExitState =
       State->remove<QEMUInCoroutineResults>(C.getStackFrame());
@@ -466,6 +480,9 @@ void QEMULockContextChecker::checkEndFunction(const ReturnStmt *RS,
   ReportBQL &= !State->get<QEMUBQLViolation>();
 
   const auto *FD = dyn_cast<FunctionDecl>(C.getStackFrame()->getDecl());
+  // The primitives themselves exist to return with the context entered.
+  if (FD && FD->getIdentifier() && classify(FD->getName()) != CallRole::None)
+    return;
   if (RCUBalance == 1 && allowsContextEscape(FD, ContextKind::RCU))
     ReportRCU = false;
   if (BQLBalance == 1 && allowsContextEscape(FD, ContextKind::BQL))

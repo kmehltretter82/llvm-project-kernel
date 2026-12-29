@@ -2398,10 +2398,26 @@ bool QEMUResourceLifetimeChecker::checkClosedFDUses(const CallEvent &Call,
   return false;
 }
 
+/// Is this call part of the body of a modelled pointer release, such as
+/// timer_free() or a GLib cleanup helper?  The release itself is recorded at
+/// its call; the calls of its inlined body must not count a second time.
+static bool insidePointerRelease(const CheckerContext &C) {
+  for (const StackFrame *SF = C.getStackFrame(); SF; SF = SF->getParent()) {
+    const auto *FD = dyn_cast<FunctionDecl>(SF->getDecl());
+    if (!FD || !FD->getIdentifier())
+      continue;
+    CallRole Role = classifyCall(FD).Role;
+    if (Role == CallRole::GLibFree || Role == CallRole::QAPIFree ||
+        Role == CallRole::TimerFree)
+      return true;
+  }
+  return false;
+}
+
 void QEMUResourceLifetimeChecker::checkPreCall(const CallEvent &Call,
                                                CheckerContext &C) const {
   const FunctionDecl *FD = getCallee(Call);
-  if (!FD)
+  if (!FD || insidePointerRelease(C))
     return;
   ClassifiedCall Classified = classifyCall(FD);
 

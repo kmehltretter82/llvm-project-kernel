@@ -980,7 +980,43 @@ void ExprEngine::processCFGElement(const CFGElement E, ExplodedNode *Pred,
       ProcessLifetimeEnd(E.castAs<CFGLifetimeEnds>().getTriggerStmt(),
                          E.castAs<CFGLifetimeEnds>().getVarDecl(), Pred);
       return;
-    case CFGElement::CleanupFunction:
+    case CFGElement::CleanupFunction: {
+      // __attribute__((cleanup(F))): evaluate F(&Var) as a plain call.
+      auto CF = E.castAs<CFGCleanupFunction>();
+      ASTContext &Ctx = getContext();
+      auto *VD = const_cast<VarDecl *>(CF.getVarDecl());
+      auto *FD = const_cast<FunctionDecl *>(CF.getFunctionDecl());
+      CallExpr *&CE = CleanupCalls[VD];
+      if (!CE) {
+        SourceLocation Loc = VD->getLocation();
+        auto Ref = [&](ValueDecl *D) {
+          return DeclRefExpr::Create(Ctx, NestedNameSpecifierLoc(),
+                                     SourceLocation(), D, false, Loc,
+                                     D->getType(), VK_LValue);
+        };
+        Expr *Addr = UnaryOperator::Create(
+            Ctx, Ref(VD), UO_AddrOf, Ctx.getPointerType(VD->getType()),
+            VK_PRValue, OK_Ordinary, Loc, false, FPOptionsOverride());
+        Expr *Fn = ImplicitCastExpr::Create(
+            Ctx, Ctx.getPointerType(FD->getType()), CK_FunctionToPointerDecay,
+            Ref(FD), nullptr, VK_PRValue, FPOptionsOverride());
+        CE = CallExpr::Create(Ctx, Fn, {Addr}, FD->getReturnType(), VK_PRValue,
+                              Loc, FPOptionsOverride());
+      }
+      const StackFrame *SF = Pred->getStackFrame();
+      ProgramStateRef State = Pred->getState();
+      State = State->BindExpr(CE->getArg(0), SF, State->getLValue(VD, SF));
+      ExplodedNodeSet Dst;
+      if (ExplodedNode *N = Engine.makeNode(PreStmt(CE, SF, nullptr), State,
+                                            Pred)) {
+        CallEventRef<> Call =
+            getStateManager().getCallEventManager().getSimpleCall(
+                CE, State, SF, getCFGElementRef());
+        evalCall(Dst, N, *Call);
+      }
+      Engine.enqueueStmtNodes(Dst, getCurrBlock(), currStmtIdx);
+      return;
+    }
     case CFGElement::FullExprCleanup:
     case CFGElement::ScopeBegin:
     case CFGElement::ScopeEnd:

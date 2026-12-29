@@ -616,8 +616,9 @@ void CoreEngine::enqueueStmtNode(ExplodedNode *N,
     return;
   }
 
-  if ((*Block)[Idx].getKind() == CFGElement::NewAllocator) {
-    WList->enqueue(N, Block, Idx+1);
+  if ((*Block)[Idx].getKind() == CFGElement::NewAllocator ||
+      (*Block)[Idx].getKind() == CFGElement::CleanupFunction) {
+    WList->enqueue(N, Block, Idx + 1);
     return;
   }
 

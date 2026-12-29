@@ -35,6 +35,7 @@
 #include "clang/StaticAnalyzer/Core/PathSensitive/SVals.h"
 #include "clang/StaticAnalyzer/Core/PathSensitive/WorkList.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include <cassert>
 #include <optional>
 #include <utility>
@@ -157,6 +158,9 @@ private:
   unsigned int currStmtIdx = 0;
   const StackFrame *CurrStackFrame = nullptr;
   const CFGBlock *CurrBlock = nullptr;
+
+  /// Synthesized calls for CFG cleanup functions in this analysis context.
+  llvm::DenseMap<const VarDecl *, CallExpr *> CleanupCalls;
 
   /// Helper object to determine if an Objective-C message expression
   /// implicitly never returns.

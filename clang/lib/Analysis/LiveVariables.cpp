@@ -488,6 +488,13 @@ LiveVariablesImpl::runOnBlock(const CFGBlock *block,
       continue;
     }
 
+    // The cleanup function gets the address of the variable and reads it.
+    if (std::optional<CFGCleanupFunction> CF =
+            elem.getAs<CFGCleanupFunction>()) {
+      val.liveDecls = DSetFact.add(val.liveDecls, CF->getVarDecl());
+      continue;
+    }
+
     if (!elem.getAs<CFGStmt>())
       continue;
 

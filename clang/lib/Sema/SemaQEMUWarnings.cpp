@@ -659,6 +659,29 @@ class QEMUConsumedErrorChecker {
         Checker.reportUse(DRE, VD, Current);
       return true;
     }
+
+    // The statements of a GNU statement expression are CFG elements of their
+    // own and come before the enclosing one: they have been scanned already.
+    bool TraverseStmtExpr(StmtExpr *) override { return true; }
+
+    // So has a nested consuming call; its argument is no use after itself.
+    bool TraverseCallExpr(CallExpr *Call) override {
+      std::optional<Consumer> Consumes = Checker.consumer(Call);
+      if (!Consumes || Consumes->Argument >= Call->getNumArgs())
+        return DynamicRecursiveASTVisitor::TraverseCallExpr(Call);
+      for (unsigned I = 0; I != Call->getNumArgs(); ++I)
+        if (I != Consumes->Argument && !TraverseStmt(Call->getArg(I)))
+          return false;
+      return true;
+    }
+
+    // "error_propagate(errp, err); return !err;" only tests the pointer.
+    bool TraverseUnaryOperator(UnaryOperator *UO) override {
+      if (UO->getOpcode() == UO_LNot &&
+          Checker.directErrorVariable(UO->getSubExpr()))
+        return true;
+      return DynamicRecursiveASTVisitor::TraverseUnaryOperator(UO);
+    }
   };
 
   const VarDecl *directErrorVariable(const Expr *E) const {

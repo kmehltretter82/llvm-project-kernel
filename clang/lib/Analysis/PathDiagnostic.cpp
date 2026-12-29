@@ -562,7 +562,8 @@ static PathDiagnosticLocation getLocationForCaller(const StackFrame *SF,
   case CFGElement::ScopeBegin:
   case CFGElement::ScopeEnd:
   case CFGElement::CleanupFunction:
-    llvm_unreachable("not yet implemented!");
+    return PathDiagnosticLocation(
+        Source.castAs<CFGCleanupFunction>().getVarDecl(), SM);
   case CFGElement::LifetimeEnds:
   case CFGElement::FullExprCleanup:
   case CFGElement::LoopExit:
